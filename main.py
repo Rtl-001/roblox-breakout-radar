@@ -7,6 +7,10 @@ import statistics
 import sys
 
 
+DISCOUNTS = [1 / math.log2(i + 2) for i in range(10)]
+IDEAL = [sum(DISCOUNTS[:i]) for i in range(11)]
+
+
 def history(game):
     daily = game.get("daily_visits", [])[-14:]
     age = max(1, game.get("days_since_release", len(daily)))
@@ -35,7 +39,7 @@ def features(game, drift):
     daily = history(game)
     rate = statistics.mean(daily[-3:]) if daily else 0
     raw_slope = trend(daily)
-    confidence = min(1, max(0, len(daily) - 1) / 6)
+    confidence = min(1, max(0, len(daily) - 1) / 13)
     slope = max(-0.3, min(0.3, raw_slope)) * 10 * confidence
     logs = [math.log1p(value) for value in daily]
     center = (len(logs) - 1) / 2
@@ -45,10 +49,10 @@ def features(game, drift):
         for i, value in enumerate(logs)
     )) if logs else 0
     jump = max((b - a for a, b in zip(logs, logs[1:])), default=0) if len(logs) >= 4 else 0
-    favorite = min(1, game.get("favorites", 0) / max(1, game["visits"])) * 20
-    session = game.get("avg_session_min", 0) / 15
+    favorite = min(0.1, game.get("favorites", 0) / max(1, game["visits"])) * 20
+    session = min(25, game.get("avg_session_min", 0)) / 15
     level = math.log((30 * rate + 1) / max(1, 100000 - game["visits"]))
-    return [
+    values = [
         level,
         slope,
         max(-0.3, min(0.3, trend(daily[-7:]))) * 10 * confidence,
@@ -62,9 +66,10 @@ def features(game, drift):
         1 / max(1, len(daily)),
         slope * (favorite + session) / 2,
         level * slope,
-        residual,
-        jump,
+        max(0, residual - 0.2),
+        max(0, jump - 0.8),
     ]
+    return values + [values[9] * values[i] for i in (0, 1, 5, 6, 10)]
 
 
 def probability(values, model):
@@ -77,34 +82,56 @@ def probability(values, model):
     return 1 / (1 + math.exp(-max(-40, min(40, logit))))
 
 
-def best_prefix(probabilities, allow_empty=True):
-    """Expected official score under independent, fitted breakout probabilities."""
-    weights = [1 / math.log2(i + 2) for i in range(10)]
-    ideal = [0]
-    for weight in weights:
-        ideal.append(ideal[-1] + weight)
-    conditional = []
-    for excluded in range(min(10, len(probabilities))):
-        counts = [1.0] + [0.0] * 10
-        for index, p in enumerate(probabilities):
-            if index == excluded:
-                continue
-            counts = ([counts[0] * (1 - p)] +
-                      [counts[n] * (1 - p) + counts[n - 1] * p for n in range(1, 10)] +
-                      [counts[10] + counts[9] * p])
-        conditional.append(counts)
+def breakout_counts(probabilities):
+    counts = [1.0] + [0.0] * 10
+    for p in probabilities:
+        counts = ([counts[0] * (1 - p)] +
+                  [counts[n] * (1 - p) + counts[n - 1] * p for n in range(1, 10)] +
+                  [counts[10] + counts[9] * p])
+    return counts
+
+
+def best_prefix(probabilities, allow_empty=True, count_bounds=(1, 10)):
+    """Expected official score, optionally conditioned on a breakout-count range."""
+    conditional = [breakout_counts(probabilities[:i] + probabilities[i + 1:])
+                   for i in range(min(10, len(probabilities)))]
     best_score = math.prod(1 - p for p in probabilities) if allow_empty else -1.0
     best_length = 0
     for length in range(1, len(conditional) + 1):
         expected = sum(
-            weights[i] * probabilities[i] * sum(
-                mass / ideal[max(length, min(10, count + 1))]
+            DISCOUNTS[i] * probabilities[i] * sum(
+                mass / IDEAL[max(length, min(10, count + 1))]
                 for count, mass in enumerate(conditional[i])
+                if count_bounds[0] <= min(10, count + 1) <= count_bounds[1]
             ) for i in range(length)
         )
         if expected > best_score + 1e-12:
             best_score, best_length = expected, length
     return best_length
+
+
+def sparse_prefix(probabilities):
+    """Maximize mean probability of clearing 0.4 and 0.6 with at most three picks."""
+    width = min(3, len(probabilities))
+    if not width:
+        return 0
+    tail = breakout_counts(probabilities[width:])
+    scores = [0.0] * width
+    for mask in range(1 << width):
+        bits = [(mask >> i) & 1 for i in range(width)]
+        mass = math.prod(p if bit else 1 - p for bit, p in zip(bits, probabilities))
+        hits, earned = sum(bits), 0.0
+        for i, bit in enumerate(bits):
+            earned += bit * DISCOUNTS[i]
+            for count, likelihood in enumerate(tail):
+                denominator = IDEAL[max(i + 1, min(10, hits + count))]
+                scores[i] += mass * likelihood * sum(
+                    earned + 1e-12 >= bar * denominator for bar in (0.4, 0.6))
+    best = 0
+    for i in range(1, width):
+        if scores[i] > scores[best] + 1e-12:
+            best = i
+    return best + 1
 
 
 def rank(snapshot, model=None):
@@ -130,7 +157,13 @@ def rank(snapshot, model=None):
         ((probability(features(g, drift), model), g["id"]) for g in eligible),
         key=lambda item: (-item[0], item[1]),
     )
-    length = best_prefix([p for p, _ in candidates], allow_empty=False)
+    probabilities = [p for p, _ in candidates]
+    expected_count = sum(probabilities)
+    if expected_count <= 3:
+        length = sparse_prefix(probabilities)
+    else:
+        bounds = (4, 8) if expected_count < 8 else (1, 10)
+        length = best_prefix(probabilities, allow_empty=False, count_bounds=bounds)
     return [game_id for _, game_id in candidates[:length]]
 
 
