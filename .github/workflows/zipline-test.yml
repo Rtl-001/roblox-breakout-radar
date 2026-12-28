@@ -1,0 +1,20 @@
+name: Zipline runner test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: zipline
+    timeout-minutes: 10
+    steps:
+      - name: Show runner info
+        run: |
+          echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
+          uname -a
+          nproc
+          free -h
+          df -h /
